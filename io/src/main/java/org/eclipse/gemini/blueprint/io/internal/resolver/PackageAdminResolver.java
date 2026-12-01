@@ -130,16 +130,10 @@ public class PackageAdminResolver implements DependencyResolver {
 	}
 
 	/**
-	 * Determines the imported bundles from the wires of the given bundle. The framework records, for every resolved
-	 * bundle, which exporter provides each package it imports, so there is no need to ask every exporter who its
-	 * importers are.
+	 * Adds the bundles the given bundle is wired to, each with the packages it provides to that bundle. Exporters are
+	 * ordered by bundle id, packages by the order in which the exporter declares them.
 	 *
-	 * <p/>
-	 * The result matches {@link #addImportedBundlesFromPackageAdmin}: exporters are ordered by bundle id, packages by
-	 * the order in which the exporter declares them, a required bundle contributes all the packages it exports, and
-	 * uninstalled exporters are left out.
-	 *
-	 * @return false if the bundle has no wiring in use (it is not resolved), in which case nothing was added
+	 * @return false if the bundle is not resolved, in which case nothing was added
 	 */
 	private boolean addImportedBundlesFromWiring(Bundle bundle, Map<Bundle, List<String>> importedBundles) {
 		BundleWiring wiring = bundle.adapt(BundleWiring.class);
@@ -159,8 +153,7 @@ public class PackageAdminResolver implements DependencyResolver {
 			wiringByExporter.put(exporter, wire.getProviderWiring());
 		}
 
-		// a bundle requiring another one (Require-Bundle) is reported by PackageAdmin as an importer of every
-		// package of the required bundle
+		// Require-Bundle gives access to every package the required bundle exports
 		for (BundleWire wire : bundleWires) {
 			Bundle exporter = wire.getProvider().getBundle();
 			Set<String> packages = packagesByExporter.computeIfAbsent(exporter, k -> new HashSet<String>());
@@ -172,7 +165,7 @@ public class PackageAdminResolver implements DependencyResolver {
 
 		for (Map.Entry<Bundle, Set<String>> entry : packagesByExporter.entrySet()) {
 			Bundle exporter = entry.getKey();
-			// required bundles were already added, and PackageAdmin only ever returned installed bundles
+			// skip bundles the caller already added, and exporters uninstalled since this bundle was wired
 			if (importedBundles.containsKey(exporter) || exporter.getState() == Bundle.UNINSTALLED) {
 				continue;
 			}
@@ -210,9 +203,8 @@ public class PackageAdminResolver implements DependencyResolver {
 	}
 
 	/**
-	 * Determines the imported bundles by asking every bundle in the framework which bundles import each of its
-	 * exported packages. Slow with many bundles, as each question takes a framework-wide lock in Felix; used for
-	 * bundles without a wiring and when {@link #USE_PACKAGE_ADMIN_PROPERTY} is set.
+	 * Adds the imported bundles by asking every bundle in the framework which bundles import each of its exported
+	 * packages. Slow with many bundles: each question takes a framework-wide lock in Felix.
 	 */
 	private void addImportedBundlesFromPackageAdmin(PackageAdmin pa, Bundle bundle, Map<Bundle, List<String>> importedBundles) {
 		Bundle[] bundles = bundleContext.getBundles();
