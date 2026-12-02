@@ -17,9 +17,15 @@ package org.eclipse.gemini.blueprint.io.internal.resolver;
 import java.security.AccessController;
 import java.security.PrivilegedAction;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -27,28 +33,37 @@ import org.eclipse.gemini.blueprint.io.internal.OsgiHeaderUtils;
 import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.ServiceReference;
+import org.osgi.framework.wiring.BundleCapability;
+import org.osgi.framework.wiring.BundleRevision;
+import org.osgi.framework.wiring.BundleWire;
+import org.osgi.framework.wiring.BundleWiring;
 import org.osgi.service.packageadmin.ExportedPackage;
 import org.osgi.service.packageadmin.PackageAdmin;
 import org.springframework.util.Assert;
 import org.springframework.util.ObjectUtils;
 
 /**
- * {@link PackageAdmin} based dependency resolver.
- * 
+ * Dependency resolver based on the wiring of the bundle, with the OSGi {@link PackageAdmin} service as a fallback.
+ *
  * <p/>
- * This implementation uses the OSGi PackageAdmin service to determine
- * dependencies between bundles. Since it's highly dependent on an external
- * service, it might be better to use a listener based implementation for poor
- * performing environments.
- * 
+ * The bundles a bundle imports from are read from its own {@link BundleWiring}. Bundles that are not resolved, and all
+ * bundles when the system property {@value #USE_PACKAGE_ADMIN_PROPERTY} is set to true, are analyzed through
+ * PackageAdmin instead, which inspects every exported package of every bundle in the framework.
+ *
  * <p/>
  * This implementation does consider required bundles.
- * 
+ *
  * @author Costin Leau
- * 
+ *
  */
-//TODO: rework to use WIRE Admin
 public class PackageAdminResolver implements DependencyResolver {
+
+	/**
+	 * System property restoring the PackageAdmin based lookup for all bundles.
+	 */
+	public static final String USE_PACKAGE_ADMIN_PROPERTY = "org.eclipse.gemini.blueprint.io.importedBundles.usePackageAdmin";
+
+	private static final boolean USE_PACKAGE_ADMIN = Boolean.getBoolean(USE_PACKAGE_ADMIN_PROPERTY);
 
 	/** logger */
 	private static final Log log = LogFactory.getLog(PackageAdminResolver.class);
@@ -97,8 +112,101 @@ public class PackageAdminResolver implements DependencyResolver {
 			}
 		}
 
-		// 2. determine imported bundles 
-		// get all bundles
+		// 2. determine imported bundles
+		if (USE_PACKAGE_ADMIN || !addImportedBundlesFromWiring(bundle, importedBundles)) {
+			addImportedBundlesFromPackageAdmin(pa, bundle, importedBundles);
+		}
+
+		List<ImportedBundle> importedBundlesList = new ArrayList<ImportedBundle>(importedBundles.size());
+
+		for (Map.Entry<Bundle, List<String>> entry : importedBundles.entrySet()) {
+			Bundle importedBundle = entry.getKey();
+			List<String> packages = entry.getValue();
+			importedBundlesList.add(new ImportedBundle(importedBundle,
+				(String[]) packages.toArray(new String[packages.size()])));
+		}
+
+		return (ImportedBundle[]) importedBundlesList.toArray(new ImportedBundle[importedBundlesList.size()]);
+	}
+
+	/**
+	 * Adds the bundles the given bundle is wired to, each with the packages it provides to that bundle. Exporters are
+	 * ordered by bundle id, packages by the order in which the exporter declares them.
+	 *
+	 * @return false if the bundle is not resolved, in which case nothing was added
+	 */
+	private boolean addImportedBundlesFromWiring(Bundle bundle, Map<Bundle, List<String>> importedBundles) {
+		BundleWiring wiring = bundle.adapt(BundleWiring.class);
+		List<BundleWire> packageWires = (wiring == null ? null : wiring.getRequiredWires(BundleRevision.PACKAGE_NAMESPACE));
+		List<BundleWire> bundleWires = (wiring == null ? null : wiring.getRequiredWires(BundleRevision.BUNDLE_NAMESPACE));
+		if (packageWires == null || bundleWires == null) {
+			return false;
+		}
+
+		Map<Bundle, Set<String>> packagesByExporter = new TreeMap<Bundle, Set<String>>(
+			Comparator.comparingLong(Bundle::getBundleId));
+		Map<Bundle, BundleWiring> wiringByExporter = new HashMap<Bundle, BundleWiring>();
+
+		for (BundleWire wire : packageWires) {
+			Bundle exporter = wire.getProvider().getBundle();
+			packagesByExporter.computeIfAbsent(exporter, k -> new HashSet<String>()).add(getPackageName(wire.getCapability()));
+			wiringByExporter.put(exporter, wire.getProviderWiring());
+		}
+
+		// Require-Bundle gives access to every package the required bundle exports
+		for (BundleWire wire : bundleWires) {
+			Bundle exporter = wire.getProvider().getBundle();
+			Set<String> packages = packagesByExporter.computeIfAbsent(exporter, k -> new HashSet<String>());
+			for (BundleCapability capability : getPackageCapabilities(wire.getProviderWiring())) {
+				packages.add(getPackageName(capability));
+			}
+			wiringByExporter.put(exporter, wire.getProviderWiring());
+		}
+
+		for (Map.Entry<Bundle, Set<String>> entry : packagesByExporter.entrySet()) {
+			Bundle exporter = entry.getKey();
+			// skip bundles the caller already added, and exporters uninstalled since this bundle was wired
+			if (importedBundles.containsKey(exporter) || exporter.getState() == Bundle.UNINSTALLED) {
+				continue;
+			}
+			List<String> packages = inDeclarationOrder(entry.getValue(), wiringByExporter.get(exporter));
+			if (!packages.isEmpty()) {
+				importedBundles.put(exporter, packages);
+			}
+		}
+		return true;
+	}
+
+	private List<String> inDeclarationOrder(Set<String> packages, BundleWiring exporterWiring) {
+		List<String> ordered = new ArrayList<String>(packages.size());
+		Set<String> remaining = new HashSet<String>(packages);
+		for (BundleCapability capability : getPackageCapabilities(exporterWiring)) {
+			String name = getPackageName(capability);
+			if (remaining.remove(name)) {
+				ordered.add(name);
+			}
+		}
+		// packages of an exporter whose wiring is no longer in use
+		List<String> rest = new ArrayList<String>(remaining);
+		Collections.sort(rest);
+		ordered.addAll(rest);
+		return ordered;
+	}
+
+	private List<BundleCapability> getPackageCapabilities(BundleWiring wiring) {
+		List<BundleCapability> capabilities = (wiring == null ? null : wiring.getCapabilities(BundleRevision.PACKAGE_NAMESPACE));
+		return (capabilities == null ? Collections.<BundleCapability> emptyList() : capabilities);
+	}
+
+	private String getPackageName(BundleCapability capability) {
+		return (String) capability.getAttributes().get(BundleRevision.PACKAGE_NAMESPACE);
+	}
+
+	/**
+	 * Adds the imported bundles by asking every bundle in the framework which bundles import each of its exported
+	 * packages. Slow with many bundles: each question takes a framework-wide lock in Felix.
+	 */
+	private void addImportedBundlesFromPackageAdmin(PackageAdmin pa, Bundle bundle, Map<Bundle, List<String>> importedBundles) {
 		Bundle[] bundles = bundleContext.getBundles();
 
 		for (int i = 0; i < bundles.length; i++) {
@@ -119,17 +227,6 @@ public class PackageAdminResolver implements DependencyResolver {
 					}
 			}
 		}
-
-		List<ImportedBundle> importedBundlesList = new ArrayList<ImportedBundle>(importedBundles.size());
-
-		for (Map.Entry<Bundle, List<String>> entry : importedBundles.entrySet()) {
-			Bundle importedBundle = entry.getKey();
-			List<String> packages = entry.getValue();
-			importedBundlesList.add(new ImportedBundle(importedBundle,
-				(String[]) packages.toArray(new String[packages.size()])));
-		}
-
-		return (ImportedBundle[]) importedBundlesList.toArray(new ImportedBundle[importedBundlesList.size()]);
 	}
 
 	/**
