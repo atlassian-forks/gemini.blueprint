@@ -40,7 +40,7 @@
         <!-- compiled against osgi Revision -->
         <osgi.ver>7.0.0</osgi.ver>
         <!-- platform versions -->
-        <!-- Felix 7.0.x supports OSGi R7 -->
+        <!-- Felix 8.0.x implements OSGi Core R8 -->
         <felix.ver>8.0.0</felix.ver>
 
         <!-- javadoc configuration -->
